@@ -66,6 +66,32 @@ postgresTest('PostgreSQL ingestion deduplicates retries by event id', async () =
     await store.close();
 });
 
+postgresTest('retention scrubs click ids beside scalar null attribution', async () => {
+    const store = createStore(connectionString);
+    const event = {
+        event_id: '20000000-0000-4000-8000-000000000011', schema_version: 'hb.analytics.event.v1',
+        event_name: 'page.viewed', occurred_at: '2026-08-29T04:00:00.000Z', source: 'browser',
+        surface: 'home', environment: 'test', visitor_id: '20000000-0000-4000-8000-000000000012',
+        session_id: '20000000-0000-4000-8000-000000000013', account_subject: null,
+        page: { path: '/', title: 'Home', referrer: null, landing: '/' }, attribution: null,
+        first_attribution: { utm_source: 'meta', fbclid: 'click' }, last_attribution: { gclid: 'click', utm_medium: 'cpc' },
+        device: null, traffic_class: 'test', properties: {},
+    };
+    const request = { countryCode: 'AR', regionCode: 'X', networkDigest: 'd'.repeat(64) };
+    await store.pool.query('delete from ingest.raw_events where event_id=$1', [event.event_id]);
+    try {
+        assert.equal(await store.insert(event, request), true);
+        await store.pool.query(`update ingest.raw_events set received_at=now()-interval '100 days' where event_id=$1`, [event.event_id]);
+        await runQualityAndRetention(store.pool);
+        const row = await store.pool.query(`select jsonb_typeof(attribution) scalar,first_attribution,last_attribution
+            from ingest.raw_events where event_id=$1`, [event.event_id]);
+        assert.deepEqual(row.rows, [{ scalar: 'null', first_attribution: { utm_source: 'meta' }, last_attribution: { utm_medium: 'cpc' } }]);
+    } finally {
+        await store.pool.query('delete from ingest.raw_events where event_id=$1', [event.event_id]);
+        await store.close();
+    }
+});
+
 postgresTest('interval views union overlapping tabs, nested intervals and reconnects', async () => {
     const pool = new pg.Pool({ connectionString });
     const account = 'a'.repeat(64);
