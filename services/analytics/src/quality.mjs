@@ -1,3 +1,11 @@
+// Collectors store an absent touch as the JSON scalar null. Key removal is
+// only defined for objects, so scrub click ids per object column and keep
+// scalar values as they are.
+function scrubClickIds(column) {
+    return `case when jsonb_typeof(${column})='object'
+            then ${column}-'fbclid'-'gclid'-'msclkid'-'ttclid' else ${column} end`;
+}
+
 export async function runQualityAndRetention(pool) {
     // Zero-duration snapshots/instant departures are valid under the interval
     // schema and contribute zero listening time. Preserve them as evidence.
@@ -51,9 +59,9 @@ export async function runQualityAndRetention(pool) {
     await pool.query(`update ingest.raw_events set network_digest=null
         where received_at < now()-interval '30 days' and network_digest is not null`);
     await pool.query(`update ingest.raw_events set
-        attribution=attribution-'fbclid'-'gclid'-'msclkid'-'ttclid',
-        first_attribution=first_attribution-'fbclid'-'gclid'-'msclkid'-'ttclid',
-        last_attribution=last_attribution-'fbclid'-'gclid'-'msclkid'-'ttclid'
+        attribution=${scrubClickIds('attribution')},
+        first_attribution=${scrubClickIds('first_attribution')},
+        last_attribution=${scrubClickIds('last_attribution')}
         where received_at < now()-interval '90 days' and (
           attribution ?| array['fbclid','gclid','msclkid','ttclid'] or
           first_attribution ?| array['fbclid','gclid','msclkid','ttclid'] or
