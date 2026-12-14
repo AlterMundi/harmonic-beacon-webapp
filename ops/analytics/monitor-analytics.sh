@@ -16,7 +16,10 @@ data_available="$(df -Pk /mnt/beacon-data | awk 'NR==2 {print $4}')"
 [[ "$data_inode_percent" -lt "${ANALYTICS_DATA_INODE_ALERT_PERCENT:-85}" ]] || exit 1
 [[ "$data_available" -ge "${ANALYTICS_DATA_DISK_RESERVE_KIB:-10485760}" ]] || exit 1
 backup_root="${ANALYTICS_BACKUP_OUTPUT:-/mnt/beacon-data/backups/analytics/postgres}"
-latest="$(find "$backup_root" -maxdepth 1 -type f -name 'hb-analytics-*.dump.age' -printf '%T@|%p\n' | sort -nr | head -1 | cut -d'|' -f2-)"
+# One pass that consumes all input: with pipefail, `sort | head` fails on
+# SIGPIPE once enough backups exist.
+latest="$(find "$backup_root" -maxdepth 1 -type f -name 'hb-analytics-*.dump.age' -printf '%T@|%p\n' |
+    awk -F'|' '$1 > newest { newest = $1; path = substr($0, index($0, "|") + 1) } END { print path }')"
 [[ -n "$latest" && -s "${latest}.sha256" ]] || { echo "analytics_backup_missing" >&2; exit 1; }
 age_seconds="$(( $(date +%s) - $(stat -c %Y -- "$latest") ))"
 [[ "$age_seconds" -le "${ANALYTICS_BACKUP_MAX_AGE_SECONDS:-28800}" ]] || { echo "analytics_backup_stale age=$age_seconds" >&2; exit 1; }
