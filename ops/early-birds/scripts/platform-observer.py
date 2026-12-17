@@ -77,8 +77,13 @@ def backup_time(directory, pattern):
 
 
 def unit_health(unit):
-    raw = command(['/usr/bin/systemctl', 'show', unit, '--property=LoadState,Result,ExecMainStatus,ExecMainExitTimestamp'])
+    raw = command(['/usr/bin/systemctl', 'show', unit,
+                   '--property=LoadState,ActiveState,Result,ExecMainStatus,ExecMainExitTimestamp'])
     fields = dict(line.split('=', 1) for line in raw.splitlines() if '=' in line)
+    if fields.get('ActiveState') in ('activating', 'deactivating', 'reloading'):
+        # systemd clears the exit record when a oneshot run starts. A run in
+        # progress is not a failure; the caller keeps the last completed result.
+        return None
     stamp = fields.get('ExecMainExitTimestamp', '')
     observed = dt.datetime.strptime(stamp, '%a %Y-%m-%d %H:%M:%S %Z').replace(tzinfo=dt.timezone.utc).timestamp()
     return int(fields.get('LoadState') == 'loaded' and fields.get('Result') == 'success'
@@ -101,8 +106,39 @@ def event_state():
     return result
 
 
+def previous_values():
+    """Last published samples, used only while a probed unit is mid-run."""
+    try:
+        if METRICS.is_symlink() or METRICS.stat().st_size > 65536:
+            return {}
+        pairs = (line.rsplit(' ', 1) for line in METRICS.read_text().splitlines() if ' ' in line)
+        return {key: float(value) for key, value in pairs}
+    except (OSError, ValueError):
+        return {}
+
+
+def completed_unit(unit, previous, service, up_name, stamp_name=None):
+    """Unit health; an in-progress run reuses the last completed observation.
+
+    A run that never completes still ages its retained timestamp into the
+    staleness alert, so a hung monitor remains visible.
+    """
+    try:
+        result = unit_health(unit)
+        if result is not None:
+            return result
+        healthy = previous[f'beacon_platform_{up_name}{{service="{service}"}}']
+        observed = previous[f'beacon_platform_{stamp_name}{{service="{service}"}}'] if stamp_name else 0
+        if healthy not in (0, 1) or not math.isfinite(observed) or observed < 0:
+            return 0, 0
+        return int(healthy), observed
+    except Exception:
+        return 0, 0
+
+
 def collect():
     values = []
+    previous = previous_values()
     def metric(name, service, value):
         values.append(f'beacon_platform_{name}{{service="{service}"}} {value}')
     for service, url in ENDPOINTS.items():
@@ -123,16 +159,10 @@ def collect():
                           'account': 'harmonic-beacon-periodic-backups.service',
                           'analytics': 'hb-analytics-backup.service',
                           'commerce-authority': 'pmp-myth-backup.service'}.items():
-        try:
-            healthy, _ = unit_health(unit)
-        except Exception:
-            healthy = 0
+        healthy, _ = completed_unit(unit, previous, service, 'backup_job_up')
         metric('backup_job_up', service, healthy)
     for service, unit in UNITS.items():
-        try:
-            healthy, observed = unit_health(unit)
-        except Exception:
-            healthy, observed = 0, 0
+        healthy, observed = completed_unit(unit, previous, service, 'monitor_up', 'monitor_timestamp_seconds')
         metric('monitor_up', service, healthy)
         metric('monitor_timestamp_seconds', service, observed)
     try:
@@ -159,10 +189,7 @@ def collect():
         metric('tls_probe_up', 'tls', 1)
     except Exception:
         metric('tls_probe_up', 'tls', 0)
-    try:
-        healthy, observed = unit_health('certbot.service')
-    except Exception:
-        healthy, observed = 0, 0
+    healthy, observed = completed_unit('certbot.service', previous, 'tls', 'tls_renewal_up', 'tls_renewal_timestamp_seconds')
     metric('tls_renewal_up', 'tls', healthy)
     metric('tls_renewal_timestamp_seconds', 'tls', observed)
     values.append(f'beacon_platform_observer_timestamp_seconds {time.time()}')
