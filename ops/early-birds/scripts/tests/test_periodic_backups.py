@@ -2,6 +2,7 @@ import importlib.util
 import os
 from pathlib import Path
 import tempfile
+import fcntl
 import unittest
 from unittest.mock import patch
 
@@ -44,3 +45,28 @@ class BackupRetentionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'unverified'):
                 m.retain(Path(tmp), 'live', 30*86400)
             self.assertTrue(paths[1].exists())
+
+
+class LockWaitTests(unittest.TestCase):
+    def test_waits_for_briefly_held_lock(self):
+        with tempfile.NamedTemporaryFile() as held:
+            holder = os.open(held.name, os.O_RDWR)
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            fd = os.open(held.name, os.O_RDWR)
+            try:
+                with patch.object(m.time, 'sleep', lambda _: os.close(holder)):
+                    m.acquire(fd, m.time.monotonic() + 60)
+            finally:
+                os.close(fd)
+
+    def test_gives_up_after_deadline(self):
+        with tempfile.NamedTemporaryFile() as held:
+            holder = os.open(held.name, os.O_RDWR)
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            fd = os.open(held.name, os.O_RDWR)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    m.acquire(fd, m.time.monotonic() - 1)
+            finally:
+                os.close(fd)
+                os.close(holder)
