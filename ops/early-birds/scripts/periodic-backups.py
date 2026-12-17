@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -20,6 +21,20 @@ TARGETS = {'live': ('beacon-postgres', 'app:postgres'),
            'account': ('earlybirds-preview-postgres-1', 'earlybirds-preview:postgres')}
 LOCKS = ['/var/lib/harmonic-beacon/app-bridge/operation.lock',
          '/var/lib/harmonic-beacon/account-delivery/.delivery-production.lock']
+# Keep lock wait plus worst-case backup time inside the unit's TimeoutStartSec=20min.
+LOCK_WAIT_SECONDS = 300
+
+
+def acquire(fd, deadline):
+    # Storage maintenance and deliveries hold these locks briefly; wait instead of skipping a backup.
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(5)
 
 
 def run(args, **kwargs):
@@ -126,18 +141,21 @@ def main():
         if ancestor.is_symlink() or ancestor.stat().st_uid != 0:
             raise RuntimeError('unsafe backup root')
     with contextlib.ExitStack() as stack:
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
         for path in ['/run/lock/harmonic-beacon-periodic-backups.lock', *LOCKS]:
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
             stack.callback(os.close, fd)
             if os.fstat(fd).st_uid != 0 or os.fstat(fd).st_nlink != 1:
                 raise RuntimeError('unsafe backup lock')
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquire(fd, deadline)
         for service, (container, identity) in TARGETS.items():
             backup(service, container, identity)
 
 
 if __name__ == '__main__':
     import sys
+    # SIGTERM (unit timeout or stop) must unwind so plaintext staging directories are removed.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
         if len(sys.argv) != 1:
             raise RuntimeError('arguments unsupported')
