@@ -54,10 +54,11 @@ class LockWaitTests(unittest.TestCase):
             fcntl.flock(holder, fcntl.LOCK_EX)
             fd = os.open(held.name, os.O_RDWR)
             try:
-                with patch.object(m.time, 'sleep', lambda _: os.close(holder)):
+                with patch.object(m.time, 'sleep', lambda _: fcntl.flock(holder, fcntl.LOCK_UN)):
                     m.acquire(fd, m.time.monotonic() + 60)
             finally:
                 os.close(fd)
+                os.close(holder)
 
     def test_gives_up_after_deadline(self):
         with tempfile.NamedTemporaryFile() as held:

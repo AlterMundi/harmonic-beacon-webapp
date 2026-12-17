@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -20,7 +21,8 @@ TARGETS = {'live': ('beacon-postgres', 'app:postgres'),
            'account': ('earlybirds-preview-postgres-1', 'earlybirds-preview:postgres')}
 LOCKS = ['/var/lib/harmonic-beacon/app-bridge/operation.lock',
          '/var/lib/harmonic-beacon/account-delivery/.delivery-production.lock']
-LOCK_WAIT_SECONDS = 900
+# Keep lock wait plus worst-case backup time inside the unit's TimeoutStartSec=20min.
+LOCK_WAIT_SECONDS = 300
 
 
 def acquire(fd, deadline):
@@ -152,6 +154,8 @@ def main():
 
 if __name__ == '__main__':
     import sys
+    # SIGTERM (unit timeout or stop) must unwind so plaintext staging directories are removed.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
         if len(sys.argv) != 1:
             raise RuntimeError('arguments unsupported')
