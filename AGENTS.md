@@ -1,5 +1,7 @@
 # Agent entry contract
 
+Read [NORTE.md](NORTE.md), this project's map, before planning, reviewing or ruling on work here.
+
 User instructions remain authoritative. For work involving environments,
 releases, deploys, incidents, backups, payments, identity, or service health,
 read `docs/ops/OPERATING_CONTRACT.md` and inspect
