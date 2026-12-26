@@ -47,6 +47,21 @@ unhealthy; they must not publish zero overdue events or healthy backups.
 Rollback stops/disables that timer, restores the prior rule file and reloads
 Prometheus, then removes only this observer's installed files/metrics.
 
+### Deliberately hibernated service
+
+When an owner pauses the PMP Myth bot on purpose, declare it in the root-owned
+file `/etc/harmonic-beacon/hibernated-services` (mode 0644, one service per
+line: `commerce-authority`). While that line exists **and** both
+`pmp-myth-monitor.timer` and `pmp-myth-backup.timer` are stopped, the observer
+publishes `beacon_platform_hibernated{service="commerce-authority"} 1` and omits
+that service's monitor and backup samples. It never reports them as healthy.
+Starting either timer resumes monitoring at once, even if the line is still
+there; remove the line then. A stopped timer without a declaration still alerts.
+The paid Listener authority is a separate runtime and stays monitored.
+
+First declared 2026-12-26, when the bot's containers, timers and public site
+were paused with a prior encrypted backup whose restore has not been tested.
+
 An overdue event does not become healthy by aging out: use authenticated Staff
 to open the right event or explicitly cancel/reschedule it after determining
 what happened. A historic SCHEDULED row needs disposition, not silent filtering.

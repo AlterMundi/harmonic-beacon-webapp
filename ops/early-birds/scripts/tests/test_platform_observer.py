@@ -2,6 +2,7 @@ import importlib.util
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -55,3 +56,49 @@ class RunningUnitTests(unittest.TestCase):
             with patch.object(m, 'METRICS', target):
                 self.assertEqual(m.previous_values(), {self.KEY.format('up'): 1.0,
                                                        self.KEY.format('timestamp_seconds'): 1797410771.0})
+
+
+class HibernationTests(unittest.TestCase):
+    STOPPED = 'LoadState=loaded\nActiveState=inactive\n'
+    ACTIVE = 'LoadState=loaded\nActiveState=active\n'
+
+    def declared(self, text='commerce-authority\n', uid=0, mode=0o100644):
+        return SimpleNamespace(lstat=lambda: SimpleNamespace(st_mode=mode, st_uid=uid, st_size=len(text)),
+                               read_text=lambda: text)
+
+    def state(self, declaration, *timers):
+        with patch.object(m, 'HIBERNATED', declaration), patch.object(m, 'command', side_effect=list(timers)):
+            return m.hibernated('commerce-authority')
+
+    def test_needs_declaration_and_every_timer_stopped(self):
+        self.assertTrue(self.state(self.declared(), self.STOPPED, self.STOPPED))
+        self.assertFalse(self.state(self.declared(), self.ACTIVE, self.STOPPED))
+        self.assertFalse(self.state(self.declared(), self.STOPPED, self.ACTIVE))
+        self.assertFalse(self.state(self.declared(), OSError()))
+        self.assertFalse(self.state(self.declared('analytics\n'), self.STOPPED, self.STOPPED))
+        self.assertFalse(self.state(Path('/nonexistent/hibernated'), self.STOPPED, self.STOPPED))
+
+    def test_unsafe_declaration_is_ignored(self):
+        self.assertFalse(self.state(self.declared(uid=1000), self.STOPPED, self.STOPPED))
+        self.assertFalse(self.state(self.declared(mode=0o100666), self.STOPPED, self.STOPPED))
+        self.assertFalse(self.state(self.declared(mode=0o120777), self.STOPPED, self.STOPPED))
+
+    def collect(self, paused):
+        with patch.object(m, 'hibernated', return_value=paused), patch.object(m, 'http_health', return_value=1), \
+                patch.object(m, 'backup_time', return_value=5), patch.object(m, 'unit_health', return_value=(0, 7)), \
+                patch.object(m, 'event_state', side_effect=RuntimeError):
+            return m.collect()
+
+    def test_paused_service_is_visible_and_others_keep_alerting(self):
+        text = self.collect(True)
+        self.assertIn('beacon_platform_hibernated{service="commerce-authority"} 1', text)
+        for name in ('monitor_up', 'monitor_timestamp_seconds', 'backup_job_up', 'backup_artifact_timestamp_seconds'):
+            self.assertNotIn(f'beacon_platform_{name}{{service="commerce-authority"}}', text)
+            self.assertIn(f'beacon_platform_{name}{{service="analytics"}}', text)
+        self.assertIn('beacon_platform_backup_probe_up{service="commerce-authority"} 1', text)
+
+    def test_resumed_service_is_monitored_again(self):
+        text = self.collect(False)
+        self.assertIn('beacon_platform_hibernated{service="commerce-authority"} 0', text)
+        self.assertIn('beacon_platform_monitor_up{service="commerce-authority"} 0', text)
+        self.assertIn('beacon_platform_backup_job_up{service="commerce-authority"} 0', text)
