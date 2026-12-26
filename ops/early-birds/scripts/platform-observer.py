@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import stat
 from pathlib import Path
 import subprocess
 import tempfile
@@ -26,6 +27,12 @@ BACKUPS = {
 UNITS = {
     'analytics': 'hb-analytics-monitor.service',
     'commerce-authority': 'pmp-myth-monitor.service',
+}
+# Operator declaration, one service per line. It only counts while every timer
+# below is stopped, so resuming the service resumes its monitoring by itself.
+HIBERNATED = Path('/etc/harmonic-beacon/hibernated-services')
+HIBERNATION_TIMERS = {
+    'commerce-authority': ('pmp-myth-monitor.timer', 'pmp-myth-backup.timer'),
 }
 EVENT_SQL = """BEGIN READ ONLY;
 SET LOCAL statement_timeout = '3000ms';
@@ -90,6 +97,24 @@ def unit_health(unit):
                and fields.get('ExecMainStatus') == '0'), observed
 
 
+def hibernated(service):
+    """True only for a declared pause whose timers are verifiably stopped."""
+    try:
+        info = HIBERNATED.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or info.st_size > 4096:
+            return False
+        if service not in HIBERNATED.read_text().split():
+            return False
+        for timer in HIBERNATION_TIMERS[service]:
+            raw = command(['/usr/bin/systemctl', 'show', timer, '--property=LoadState,ActiveState'])
+            fields = dict(line.split('=', 1) for line in raw.splitlines() if '=' in line)
+            if fields.get('LoadState') != 'loaded' or fields.get('ActiveState') != 'inactive':
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def event_state():
     identity = command(['/usr/bin/docker', 'inspect', 'beacon-postgres', '--format',
                         '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}'])
@@ -147,6 +172,9 @@ def collect():
         except Exception:
             healthy = 0
         metric('health_up', service, healthy)
+    paused = {service for service in HIBERNATION_TIMERS if hibernated(service)}
+    for service in HIBERNATION_TIMERS:
+        metric('hibernated', service, int(service in paused))
     for service, (directory, pattern) in BACKUPS.items():
         try:
             observed = backup_time(directory, pattern)
@@ -154,14 +182,19 @@ def collect():
         except Exception:
             observed, available = 0, 0
         metric('backup_probe_up', service, available)
-        metric('backup_artifact_timestamp_seconds', service, observed)
+        if service not in paused:
+            metric('backup_artifact_timestamp_seconds', service, observed)
     for service, unit in {'live': 'harmonic-beacon-periodic-backups.service',
                           'account': 'harmonic-beacon-periodic-backups.service',
                           'analytics': 'hb-analytics-backup.service',
                           'commerce-authority': 'pmp-myth-backup.service'}.items():
+        if service in paused:
+            continue  # Neither healthy nor failed: only the hibernated metric speaks.
         healthy, _ = completed_unit(unit, previous, service, 'backup_job_up')
         metric('backup_job_up', service, healthy)
     for service, unit in UNITS.items():
+        if service in paused:
+            continue
         healthy, observed = completed_unit(unit, previous, service, 'monitor_up', 'monitor_timestamp_seconds')
         metric('monitor_up', service, healthy)
         metric('monitor_timestamp_seconds', service, observed)
