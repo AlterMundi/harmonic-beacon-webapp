@@ -16,6 +16,26 @@ through the adapter as unavailable. There is no direct-Compose or generic-root
 fallback. External recipient delivery is a separate hosted evidence gate and
 is never fabricated by the local receipt.
 
+### Before dispatching a delivery
+
+Follow the owner-admission order in the contract: runner stopped, dispatch, write the
+admission, start the runner, and stop it again afterwards. The dedicated runner
+(`hb-analytics-runner.service` on Mona) stays disabled between deliveries. Two host conditions
+stopped the 2026-12-29 delivery before it reached production:
+
+- **Runner registration expired.** GitHub deletes the registration of a self-hosted runner that
+  has been offline for about two weeks. The unit then exits a few seconds after starting and its
+  journal says `The runner registration has been deleted`. Move `.runner`, `.credentials` and
+  `.credentials_rsaparams` to a dated private directory, then run `config.sh` as
+  `analytics-runner` with a fresh registration token, the name `mona-analytics` and the labels
+  `mona,analytics-delivery`.
+- **Sigstore refuses Mona over IPv6.** `tuf-repo-cdn.sigstore.dev` answered 403 over IPv6 and 200
+  over IPv4, so signature verification failed. Compare `curl -4` and `curl -6` first. If it still
+  happens, map that one name to its current IPv4 address in `/etc/hosts` during the delivery and
+  remove the line afterwards. Never skip the verification.
+
+Pull the exact image digest on Mona before starting the runner; the helper does not pull it.
+
 ## Service and ownership
 
 The Live repository owns collector, worker, mart and `/ops/analytics`. Account owns canonical
