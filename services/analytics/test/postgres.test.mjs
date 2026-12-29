@@ -226,6 +226,50 @@ postgresTest('source retry failures are deduplicated, backed off and resolved', 
     await pool.end();
 });
 
+postgresTest('Listener sync survives a lease and a playback interval active for more than 24 hours', async () => {
+    const pool = new pg.Pool({ connectionString });
+    const ingestor = new SourceIngestor({
+        analyticsPool: pool, identitySecret: 'test-identity-secret-with-32-characters', urls: {},
+    });
+    const id = '30000000-0000-4000-8000-000000000001';
+    const day = 24 * 60 * 60 * 1000;
+    const begun = new Date('2026-08-28T14:29:40.058Z');
+    let now;
+    ingestor.sources.listener = {
+        query: async sql => {
+            const base = { id, account_id: 'long-listener', device_digest: 'device', updated_at: now };
+            const rows = sql.includes('from early_bird_listening_intervals') ? [{
+                ...base, started_at: begun, ended_at: now,
+                source_category: 'beacon', access_class: 'member', synthetic: false,
+            }] : sql.includes('from early_bird_stream_leases') ? [{
+                ...base, created_at: begun, last_seen_at: now,
+                expires_at: new Date(now.getTime() + 60_000), evicted_at: null, presence: 'LISTENING',
+            }] : [];
+            return { rows, rowCount: rows.length };
+        },
+        end: async () => {},
+    };
+    const clean = () => pool.query('delete from mart.listening_intervals where source_key like $1', [`${id}%`]);
+    await clean();
+    try {
+        for (const elapsed of [60_000, day + 6 * 60 * 60 * 1000, 2 * day + 60_000]) {
+            now = new Date(begun.getTime() + elapsed);
+            await ingestor.syncListener();
+            const lease = await pool.query(`select started_at,ended_at from mart.listening_intervals
+                where source_system='listener-lease-backfill' and source_key=$1`, [id]);
+            assert.deepEqual(lease.rows, [{ started_at: new Date(now.getTime() - 45_000), ended_at: now }]);
+            const played = await pool.query(`select duration_seconds from mart.listening_intervals_unioned
+                where account_subject=$1 and traffic_class<>'unknown'`, [ingestor.subject('account', 'long-listener')]);
+            assert.deepEqual(played.rows.map(row => Number(row.duration_seconds)), [elapsed / 1000]);
+        }
+    } finally {
+        await clean();
+        await pool.query("delete from ops.source_watermarks where source='listener'");
+        await ingestor.close();
+        await pool.end();
+    }
+});
+
 postgresTest('Meta fixture sync projects and idempotently updates campaign delivery', async () => {
     const pool = new pg.Pool({ connectionString });
     const entityId = 'fixture-campaign-474';
