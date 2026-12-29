@@ -4,6 +4,27 @@ import pg from 'pg';
 import { parseInternalSubjects } from './traffic.mjs';
 
 const { Pool } = pg;
+
+// mart.listening_intervals holds at most 24 hours per row. Longer continuous
+// playback becomes adjacent rows, which the unioned view joins back together.
+const MAX_LISTENING_ROW_MS = 24 * 60 * 60 * 1000;
+
+export function listeningSegments({ id, started_at: startedAt, ended_at: endedAt }) {
+    const start = new Date(startedAt).getTime();
+    const end = new Date(endedAt).getTime();
+    const segments = [];
+    let from = start;
+    do {
+        const to = Math.min(end, from + MAX_LISTENING_ROW_MS);
+        segments.push({
+            key: segments.length ? `${id}#${segments.length}` : id,
+            startedAt: new Date(from), endedAt: new Date(to),
+        });
+        from = to;
+    } while (from < end);
+    return segments;
+}
+
 export class SourceIngestor {
     constructor({ analyticsPool, identitySecret = process.env.ANALYTICS_IDENTITY_SECRET, urls = {} }) {
         if (!identitySecret || identitySecret.length < 32) throw new Error('ANALYTICS_IDENTITY_SECRET must contain at least 32 characters');
@@ -117,7 +138,8 @@ export class SourceIngestor {
                 // A reused pre-instrumentation lease cannot prove its complete
                 // playback history. Preserve only the last heartbeat-sized
                 // LISTENING sample and classify it unknown so it never enters
-                // the default real-duration metric.
+                // the default real-duration metric. The sample moves with the
+                // lease: keeping its first start would claim unproven playback.
                 if (row.presence !== 'LISTENING') continue;
                 const endedAt = [row.last_seen_at, row.expires_at, row.evicted_at].filter(Boolean).map(v => new Date(v)).sort((a, b) => a - b)[0];
                 if (!endedAt) continue;
@@ -130,7 +152,9 @@ export class SourceIngestor {
                 await db.query(`insert into mart.listening_intervals
                     (source_system,source_key,account_subject,device_subject,started_at,ended_at,source_category,access_class,environment,traffic_class)
                     values('listener-lease-backfill',$1,$2,$3,$4,$5,'beacon','legacy-lease','production','unknown')
-                    on conflict(source_system,source_key) do update set ended_at=greatest(mart.listening_intervals.ended_at,excluded.ended_at),ingested_at=now()`, [
+                    on conflict(source_system,source_key) do update set started_at=excluded.started_at,
+                      ended_at=excluded.ended_at,ingested_at=now()
+                    where excluded.ended_at >= mart.listening_intervals.ended_at`, [
                     row.id, subject, this.subject('device', row.device_digest), startedAt, endedAt,
                 ]);
                 written += 1;
@@ -138,14 +162,16 @@ export class SourceIngestor {
             for (const row of durableIntervals.rows) {
                 if (!row.ended_at || new Date(row.ended_at) < new Date(row.started_at)) continue;
                 const subject = this.subject('account', row.account_id);
-                await db.query(`insert into mart.listening_intervals
-                    (source_system,source_key,account_subject,device_subject,started_at,ended_at,source_category,access_class,environment,traffic_class)
-                    values('listener-interval',$1,$2,$3,$4,$5,$6,$7,'production',$8)
-                    on conflict(source_system,source_key) do update set ended_at=greatest(mart.listening_intervals.ended_at,excluded.ended_at),ingested_at=now()`, [
-                    row.id, subject, this.subject('device', row.device_digest), row.started_at, row.ended_at,
-                    row.source_category, row.access_class, row.synthetic ? 'synthetic' : this.traffic(subject),
-                ]);
-                written += 1;
+                for (const segment of listeningSegments(row)) {
+                    await db.query(`insert into mart.listening_intervals
+                        (source_system,source_key,account_subject,device_subject,started_at,ended_at,source_category,access_class,environment,traffic_class)
+                        values('listener-interval',$1,$2,$3,$4,$5,$6,$7,'production',$8)
+                        on conflict(source_system,source_key) do update set ended_at=greatest(mart.listening_intervals.ended_at,excluded.ended_at),ingested_at=now()`, [
+                        segment.key, subject, this.subject('device', row.device_digest), segment.startedAt, segment.endedAt,
+                        row.source_category, row.access_class, row.synthetic ? 'synthetic' : this.traffic(subject),
+                    ]);
+                    written += 1;
+                }
             }
             for (const row of memberships.rows) {
                 const subject = this.subject('account', row.account_id);
