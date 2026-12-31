@@ -44,6 +44,8 @@ Install the reviewed script mode 0755 under
 `harmonic-beacon-platform-observer.timer` and start its service. Inspect finite
 metrics and Prometheus series before enabling rules. Missing/failed checks stay
 unhealthy; they must not publish zero overdue events or healthy backups.
+After a host reboot, a job that has not run yet keeps its last published result;
+its timestamp still ages into the staleness alerts.
 Rollback stops/disables that timer, restores the prior rule file and reloads
 Prometheus, then removes only this observer's installed files/metrics.
 
@@ -188,7 +190,10 @@ configuration and template before applying changes. Render the new Alertmanager
 config using the **existing private recipient**, validate with the deployed
 `amtool check-config`, and validate rules with deployed `promtool check rules`.
 Validate the new template too. Update the mounted file contents (do not rename a
-single-file bind mount), then signal only the affected process with SIGHUP.
+single-file bind mount), then signal only the affected process with SIGHUP from
+inside its container: `docker exec <container> kill -HUP 1`. Do not use
+`docker kill --signal=HUP`: Docker then treats the container as stopped by hand,
+and `unless-stopped` does not start it again after a host reboot.
 Read back reload-success metrics, exact configuration/rules and the bounded
 Telegram drill. On failure restore those saved bytes and SIGHUP again. Never
 print the rendered config: it contains the private recipient. Record source SHA,
