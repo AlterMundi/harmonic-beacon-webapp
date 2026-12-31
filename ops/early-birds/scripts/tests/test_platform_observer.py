@@ -44,6 +44,24 @@ class RunningUnitTests(unittest.TestCase):
             self.assertEqual(m.completed_unit('pmp-myth-monitor.service', {}, 'commerce-authority',
                                               'monitor_up', 'monitor_timestamp_seconds'), (0, 0))
 
+    def test_reboot_keeps_last_completed_observation(self):
+        never_run = self.SHOW_RUNNING.replace('activating', 'inactive')
+        for healthy in (1, 0):
+            previous = {self.KEY.format('up'): float(healthy), self.KEY.format('timestamp_seconds'): 1797410771.0}
+            with patch.object(m, 'command', return_value=never_run):
+                self.assertEqual(m.completed_unit('pmp-myth-monitor.service', previous, 'commerce-authority',
+                                                  'monitor_up', 'monitor_timestamp_seconds'), (healthy, 1797410771.0))
+
+    def test_missing_or_failed_unit_without_exit_record_still_fails(self):
+        never_run = self.SHOW_RUNNING.replace('activating', 'inactive')
+        previous = {self.KEY.format('up'): 1.0, self.KEY.format('timestamp_seconds'): 1797410771.0}
+        for shown in (never_run.replace('LoadState=loaded', 'LoadState=not-found'),
+                      never_run.replace('ActiveState=inactive', 'ActiveState=failed')
+                               .replace('Result=success', 'Result=exit-code')):
+            with patch.object(m, 'command', return_value=shown):
+                self.assertEqual(m.completed_unit('pmp-myth-monitor.service', previous, 'commerce-authority',
+                                                  'monitor_up', 'monitor_timestamp_seconds'), (0, 0))
+
     def test_completed_run_is_reported_directly(self):
         with patch.object(m, 'command', return_value=self.SHOW_DONE):
             self.assertEqual(m.completed_unit('pmp-myth-monitor.service', {}, 'commerce-authority',

@@ -92,6 +92,11 @@ def unit_health(unit):
         # progress is not a failure; the caller keeps the last completed result.
         return None
     stamp = fields.get('ExecMainExitTimestamp', '')
+    if (not stamp and fields.get('LoadState') == 'loaded' and fields.get('ActiveState') == 'inactive'
+            and fields.get('Result') == 'success'):
+        # A host reboot erases the exit record. Not having run since boot is not
+        # a failure; the retained timestamp still ages into the staleness alert.
+        return None
     observed = dt.datetime.strptime(stamp, '%a %Y-%m-%d %H:%M:%S %Z').replace(tzinfo=dt.timezone.utc).timestamp()
     return int(fields.get('LoadState') == 'loaded' and fields.get('Result') == 'success'
                and fields.get('ExecMainStatus') == '0'), observed
@@ -143,7 +148,7 @@ def previous_values():
 
 
 def completed_unit(unit, previous, service, up_name, stamp_name=None):
-    """Unit health; an in-progress run reuses the last completed observation.
+    """Unit health; an in-progress or not-yet-run unit reuses the last observation.
 
     A run that never completes still ages its retained timestamp into the
     staleness alert, so a hung monitor remains visible.
